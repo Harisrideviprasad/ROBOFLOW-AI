@@ -2635,7 +2635,7 @@
       <div class="auth-field"><label>Work Email</label><input type="email" id="ulEmail" required placeholder="you@warehouse.io"></div>
       <div class="auth-field"><label>Password</label><input type="password" id="ulPass" required placeholder="••••••••"></div>
       <button type="submit" class="auth-submit user-s">Sign In to User Dashboard</button>
-      <div class="auth-switch-link">New warehouse team? <a id="lnkGoSignup">New warehouse team? Create free demo account →</a></div>
+      <div class="auth-switch-link">New warehouse team? <a id="lnkGoSignup">Create free demo account →</a></div>
     </form>
 
     <!-- User Free Trial Registration Form -->
@@ -2871,7 +2871,7 @@
           <span class="dash-badge user" id="usrPlanBadge">DEMO ACCOUNT</span>
           <strong style="font-size:16px;color:#FFFFFF;" id="usrWelcome">Welcome back!</strong>
         </div>
-        <div style="font-size:12.5px;color:#CBD5E1;" id="usrPlanDesc">Test ROBOFLOW-AI with your shuttles free for 30 days. Switch to a Monthly or Annual plan anytime.</div>
+        <div style="font-size:12.5px;color:#CBD5E1;" id="usrPlanDesc">Explore the live simulator and floor-plan analyzer. Choose an 8-week pilot or licence plan anytime.</div>
         <div class="quota-bars">
           <div class="quota-item">
             <small><span>Shuttle Limit</span><b id="usrQuotaShuttle">12 / 14</b></small>
@@ -5092,17 +5092,18 @@ function renderCloudStatus(health) {
 
   cloudState.online = true;
   pill.classList.add("online");
-  pillTxt.textContent = "CLOUD SYNC LIVE";
+  pillTxt.textContent = health.serverless ? "CLOUD API LIVE" : "CLOUD SYNC LIVE";
   banner.className = "cloud-note";
-  const authNote = health.auth_enabled ? "API Key auth enabled" : "Open local dev mode";
-  banner.innerHTML = `Connected to <strong>${escapeHtml(health.service)}</strong> • Storage: <code>${escapeHtml(health.db_file)}</code> • ${escapeHtml(authNote)} • Live SSE push active across tabs.`;
+  const authNote = health.auth_enabled ? "API Key auth enabled" : "Open demo mode";
+  const syncNote = health.serverless ? "Serverless REST mode (/tmp demo SQLite — resets on cold start)" : "Live SSE push active across tabs";
+  banner.innerHTML = `Connected to <strong>${escapeHtml(health.service)}</strong> • Storage: <code>${escapeHtml(health.db_file)}</code> • ${escapeHtml(authNote)} • ${escapeHtml(syncNote)}.`;
   stateBox.className = "cloud-kpi ok";
   el("ckState").textContent = "LIVE";
   el("ckSites").textContent = health.counts.sites;
   el("ckBps").textContent = health.counts.blueprints;
   el("ckOrders").textContent = health.counts.wms_orders_ingested;
   const up = health.uptime_sec < 60 ? `${Math.round(health.uptime_sec)}s` : `${Math.round(health.uptime_sec / 60)}m`;
-  el("ckSse").textContent = `${health.live_sse_clients} / ${up}`;
+  el("ckSse").textContent = health.serverless ? `REST / ${up}` : `${health.live_sse_clients} / ${up}`;
 }
 
 async function fetchJson(path, opts = {}) {
@@ -5120,7 +5121,11 @@ async function cloudCheckHealth() {
   try {
     const h = await fetchJson("/api/health", { cache: "no-store" });
     renderCloudStatus(h);
-    connectCloudSSE();
+    if (h.serverless) {
+      closeCloudSSE();
+    } else {
+      connectCloudSSE();
+    }
     return true;
   } catch (_) {
     renderCloudStatus(null);
@@ -5922,14 +5927,16 @@ async function refreshUserDashboard() {
   if (!u) return;
   el("usrCompanyLbl").textContent = `${u.company_name} • ${u.email}`;
   el("usrWelcome").textContent = `Welcome, ${u.full_name}`;
-  const isTrial = u.billing_cycle === "trial";
-  el("usrPlanBanner").className = "trial-banner" + (isTrial ? "" : " paid");
-  el("usrPlanBadge").textContent = isTrial ? `DEMO ACCOUNT` : `${u.plan_name.toUpperCase()} • ${u.billing_cycle.toUpperCase()}`;
-  el("usrPlanDesc").textContent = isTrial
-    ? `You have free testing access for your shuttles until ${u.trial_ends_at || "—"}. Upgrade to a Monthly or Annual plan anytime to continue without interruption.`
+  const isDemo = u.billing_cycle === "demo" || u.billing_cycle === "trial" || u.plan_id === "none";
+  el("usrPlanBanner").className = "trial-banner" + (isDemo ? "" : " paid");
+  el("usrPlanBadge").textContent = isDemo ? `DEMO ACCOUNT` : `${u.plan_name.toUpperCase()} • ${u.billing_cycle.toUpperCase()}`;
+  el("usrPlanDesc").textContent = isDemo
+    ? (u.trial_ends_at
+        ? `You have free testing access for your shuttles until ${u.trial_ends_at}. Choose an 8-week pilot or licence plan anytime.`
+        : `Free enquiry & demo access. Choose an 8-week pilot or Starter / Growth / Enterprise licence anytime.`)
     : `Active ${u.billing_cycle} subscription through ${u.plan_expires_at || "—"}.`;
-  el("usrDaysLeft").textContent = u.days_remaining;
-  el("usrDaysLbl").textContent = isTrial ? "Trial Days Left" : "Days In Cycle";
+  el("usrDaysLeft").textContent = isDemo ? (u.days_remaining || "DEMO") : u.days_remaining;
+  el("usrDaysLbl").textContent = isDemo ? "Account Mode" : "Days In Cycle";
 
   try {
     const [h, hist, bms] = await Promise.all([
@@ -5943,9 +5950,9 @@ async function refreshUserDashboard() {
     el("usrQuotaShuttle").textContent = `${el("rngBots").value} / ${shCap}`;
     el("usrQuotaSites").textContent = `${h.counts.sites} / ${siteCap}`;
     el("usrQuotaBps").textContent = `${h.counts.blueprints} / ${bpCap}`;
-    el("usrBarShuttle").style.width = `${u.shuttle_limit >= 9999 ? 15 : Math.min(100, Math.round((+el("rngBots").value / u.shuttle_limit) * 100))}%`;
-    el("usrBarSites").style.width = `${u.site_limit >= 999 ? 15 : Math.min(100, Math.round((h.counts.sites / u.site_limit) * 100))}%`;
-    el("usrBarBps").style.width = `${u.blueprint_limit >= 999 ? 15 : Math.min(100, Math.round((h.counts.blueprints / u.blueprint_limit) * 100))}%`;
+    el("usrBarShuttle").style.width = `${u.shuttle_limit >= 9999 ? 15 : Math.min(100, Math.round((+el("rngBots").value / Math.max(1, u.shuttle_limit)) * 100))}%`;
+    el("usrBarSites").style.width = `${u.site_limit >= 999 ? 15 : Math.min(100, Math.round((h.counts.sites / Math.max(1, u.site_limit)) * 100))}%`;
+    el("usrBarBps").style.width = `${u.blueprint_limit >= 999 ? 15 : Math.min(100, Math.round((h.counts.blueprints / Math.max(1, u.blueprint_limit)) * 100))}%`;
 
     const latest = (bms.benchmarks || [])[0];
     el("usrLiveSnapshot").innerHTML = `

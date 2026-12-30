@@ -1,0 +1,13 @@
+# Exclude unrelated Node/Express file that breaks Vercel auto-detection
+server.js
+
+# Python cache & local artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.env
+.env.*
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini

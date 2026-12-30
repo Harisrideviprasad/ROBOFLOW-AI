@@ -35,6 +35,7 @@ import secrets
 import json
 import os
 import queue
+import shutil
 import sqlite3
 import threading
 import time
@@ -45,7 +46,11 @@ from urllib.parse import urlparse, parse_qs
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 HTML_FILE = os.path.join(BASE_DIR, "ROBOFLOW-AI.html")
-DB_FILE = os.path.join(BASE_DIR, "roboflow_cloud.db")
+IS_SERVERLESS = bool(os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
+SEED_DB_FILE = os.path.join(BASE_DIR, "roboflow_cloud.db")
+DB_FILE = os.environ.get("ROBOFLOW_DB_PATH") or (
+    os.path.join("/tmp", "roboflow_cloud.db") if IS_SERVERLESS else SEED_DB_FILE
+)
 HOST = os.environ.get("ROBOFLOW_HOST", "0.0.0.0")
 PORT = int(os.environ.get("ROBOFLOW_PORT", "8080"))
 API_KEY = os.environ.get("ROBOFLOW_API_KEY", "").strip()
@@ -102,6 +107,22 @@ def hash_password(password, salt_hex=None):
 def verify_password(password, expected_hash, salt_hex):
     dk_hex, _ = hash_password(password, salt_hex)
     return hmac.compare_digest(dk_hex, expected_hash)
+
+def parse_int(val, default, lo=None, hi=None, field="value"):
+    if val is None or (isinstance(val, str) and not val.strip()):
+        n = default
+    elif isinstance(val, bool):
+        raise ValueError(f"Invalid integer for '{field}'")
+    else:
+        try:
+            n = int(val)
+        except (TypeError, ValueError):
+            raise ValueError(f"Invalid integer for '{field}'")
+    if lo is not None:
+        n = max(lo, n)
+    if hi is not None:
+        n = min(hi, n)
+    return n
 
 # Subscription Plans Catalog (Matches Revenue PDF exactly — proposed estimates, no free trial)
 PLAN_CATALOG = [
@@ -290,6 +311,14 @@ def get_conn():
 
 def init_db():
     with _db_lock:
+        db_dir = os.path.dirname(DB_FILE)
+        if db_dir:
+            os.makedirs(db_dir, exist_ok=True)
+        if IS_SERVERLESS and DB_FILE != SEED_DB_FILE and not os.path.exists(DB_FILE) and os.path.exists(SEED_DB_FILE):
+            try:
+                shutil.copy2(SEED_DB_FILE, DB_FILE)
+            except OSError:
+                pass
         conn = get_conn()
         cur = conn.cursor()
         cur.executescript("""
@@ -410,7 +439,6 @@ def init_db():
         """)
         now_dt = utc_now_dt()
         now_s = fmt_dt(now_dt)
-        trial_end_s = fmt_dt(now_dt + timedelta(days=30))
 
         # Seed default Admin account if missing
         if cur.execute("SELECT COUNT(*) FROM users WHERE email=?", ("admin@roboflow.ai",)).fetchone()[0] == 0:
@@ -480,7 +508,7 @@ def build_help_reply(question, conn):
     bm_d = dict(bm) if bm else None
 
     # 1. Pricing / Plans / Pilot / Rupees / Monthly / Quarterly / Annual
-    if any(k in q for k in ("price", "plan", "cost", "rupee", "inr", "₹", "monthly", "quarterly", "annual", "year", "trial", "free", "pilot", "mapping", "integration", "billing", "pay", "subscribe", "upgrade", "licence", "license")):
+    if any(k in q for k in ("price", "pricing", "plan", "cost", "rupee", "inr", "₹", "monthly", "quarterly", "annual", "year", "trial", "free", "pilot", "mapping", "integration", "billing", "pay", "subscribe", "upgrade", "licence", "license")):
         return {
             "reply": (
                 "**ROBOFLOW-AI Subscription Plans & One-Time Fees (INR — proposed estimates):**\n"
@@ -503,7 +531,7 @@ def build_help_reply(question, conn):
         return {
             "reply": (
                 "**User & Admin Login Portals:**\n"
-                "• **User Dashboard (Free Trial & Plans):** `demo@clientwarehouse.io` / `User@2026`\n"
+                "• **User Dashboard (Demo & Plans):** `demo@clientwarehouse.io` / `User@2026`\n"
                 "• **Admin Dashboard (Prototype + Partners + Revenue):** `admin@roboflow.ai` / `Admin@2026`\n"
                 "You can also click **Create account** inside User Login to register a new email and explore the live demo and choose a Starter, Growth, Enterprise licence, or 8-week pilot.\n\n"
                 "*Honesty note:* Pre-seeded partner companies in the Admin Dashboard are clearly marked **DEMO** sample placeholders until you add real onboarded clients."
@@ -631,7 +659,7 @@ def build_help_reply(question, conn):
                 "Hello! I'm happy to help you use **ROBOFLOW-AI**. Here are the quickest things I can explain:\n"
                 "• **How Mode C prevents deadlocks & battery queues**\n"
                 "• **How to upload & analyze a PDF / image warehouse blueprint**\n"
-                "• **Free 30-Day Trial & ₹ Monthly / Annual plans**\n"
+                "• **Enquiry & Demo Account, 8-Week Pilot & ₹ plans**\n"
                 "• **User & Admin Login credentials and dashboards**\n"
                 "• **Live Benchmark results, Cloud API webhooks & VDA 5050**\n\n"
                 "Just type your question below or click a quick topic chip!"
@@ -647,7 +675,7 @@ def build_help_reply(question, conn):
     return {
         "reply": (
             "I don't have a specific match for that exact phrase yet, but here's where I can help right away:\n"
-            "• Ask about **deadlocks / Mode C**, **battery charging**, **blueprint PDF upload**, **300-tick benchmark results**, **Free Trial & ₹ plans**, **User/Admin logins**, or **Cloud API / WMS webhooks**.\n"
+            "• Ask about **deadlocks / Mode C**, **battery charging**, **blueprint PDF upload**, **300-tick benchmark results**, **Plans & 8-Week Pilot**, **User/Admin logins**, or **Cloud API / WMS webhooks**.\n"
             "*Note:* I'm a knowledge-based help assistant grounded in the ROBOFLOW-AI platform (not connected to an external live human agent)."
         ),
         "actions": [
@@ -675,17 +703,26 @@ class RoboFlowHandler(BaseHTTPRequestHandler):
 
     def send_json(self, code, obj):
         body = json.dumps(obj, indent=2).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_cors()
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_cors()
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
 
     def read_json(self):
-        length = int(self.headers.get("Content-Length", "0"))
-        if length <= 0 or length > 2_000_000:
+        raw_len = self.headers.get("Content-Length", "0")
+        try:
+            length = int(raw_len)
+        except ValueError:
+            raise ValueError("Invalid Content-Length header")
+        if length <= 0:
             return None
+        if length > 2_000_000:
+            raise ValueError("Request body too large (max 2 MB)")
         raw = self.rfile.read(length)
         return json.loads(raw.decode("utf-8"))
 
@@ -737,7 +774,7 @@ class RoboFlowHandler(BaseHTTPRequestHandler):
             auth = self.headers.get("Authorization", "")
             if auth.lower().startswith("bearer "):
                 tok = auth[7:].strip()
-        return tok == API_KEY
+        return hmac.compare_digest(tok, API_KEY)
 
     def do_OPTIONS(self):
         self.send_response(204)
@@ -756,16 +793,33 @@ class RoboFlowHandler(BaseHTTPRequestHandler):
                 return
             with open(HTML_FILE, "rb") as f:
                 body = f.read()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
             return
 
         # Live Server-Sent Events stream
         if path == "/api/stream":
+            if IS_SERVERLESS:
+                hello = json.dumps({"status": "connected", "serverless": True, "time": utc_now(), "clients": 1})
+                body = f"retry: 60000\nevent: connected\ndata: {hello}\n\n".encode("utf-8")
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_cors()
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
@@ -810,7 +864,8 @@ class RoboFlowHandler(BaseHTTPRequestHandler):
             self.send_json(200, {
                 "service": "ROBOFLOW-AI Cloud Coordinator",
                 "status": "online",
-                "database": "sqlite3 (persistent)",
+                "serverless": IS_SERVERLESS,
+                "database": "sqlite3 (/tmp ephemeral demo)" if IS_SERVERLESS else "sqlite3 (persistent)",
                 "db_file": os.path.basename(DB_FILE),
                 "auth_enabled": bool(API_KEY),
                 "uptime_sec": round(time.time() - START_TIME, 1),
@@ -1083,7 +1138,11 @@ class RoboFlowHandler(BaseHTTPRequestHandler):
             name = str(body.get("name", "")).strip()[:48]
             region = str(body.get("region", "custom-region")).strip()[:32]
             preset = str(body.get("map_preset", "classic")).strip()[:24]
-            bots = max(6, min(18, int(body.get("shuttle_count", 12))))
+            try:
+                bots = parse_int(body.get("shuttle_count"), 12, lo=6, hi=18, field="shuttle_count")
+            except ValueError as e:
+                self.send_json(400, {"error": str(e)})
+                return
             if not name:
                 self.send_json(400, {"error": "Site name required"})
                 return
@@ -1091,12 +1150,14 @@ class RoboFlowHandler(BaseHTTPRequestHandler):
             rec = {"id": sid, "name": name, "region": region, "map_preset": preset, "shuttle_count": bots, "created_at": utc_now()}
             with _db_lock:
                 conn = get_conn()
-                conn.execute(
-                    "INSERT INTO sites (id, name, region, map_preset, shuttle_count, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                    (sid, name, region, preset, bots, rec["created_at"])
-                )
-                conn.commit()
-                conn.close()
+                try:
+                    conn.execute(
+                        "INSERT INTO sites (id, name, region, map_preset, shuttle_count, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                        (sid, name, region, preset, bots, rec["created_at"])
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
             broadcast_event("site_created", rec)
             self.send_json(201, rec)
             return
@@ -1104,22 +1165,34 @@ class RoboFlowHandler(BaseHTTPRequestHandler):
         # Save custom blueprint to SQLite & broadcast to connected clients
         if path == "/api/blueprints":
             name = str(body.get("name", "Shared Blueprint")).strip()[:40]
-            w = max(12, min(24, int(body.get("w", 18))))
-            h = max(8, min(15, int(body.get("h", 11))))
+            try:
+                w = parse_int(body.get("w"), 18, lo=12, hi=24, field="w")
+                h = parse_int(body.get("h"), 11, lo=8, hi=15, field="h")
+            except ValueError as e:
+                self.send_json(400, {"error": str(e)})
+                return
             grid = body.get("grid")
-            if not isinstance(grid, list) or len(grid) < 8:
+            if not isinstance(grid, list) or len(grid) < 8 or not all(isinstance(r, list) for r in grid):
                 self.send_json(400, {"error": "Valid 2D grid array required"})
                 return
+            def cell_is_wall(ry, cx):
+                if ry < 0 or ry >= len(grid):
+                    return True
+                row = grid[ry]
+                if cx < 0 or cx >= len(row):
+                    return True
+                return row[cx] == 1
             narrow = 0
             chargers = 0
             for y in range(min(h, len(grid))):
-                for x in range(min(w, len(grid[y]))):
-                    v = grid[y][x]
+                row = grid[y]
+                for x in range(min(w, len(row))):
+                    v = row[x]
                     if v == 3:
                         chargers += 1
                     elif v == 0:
-                        vw = (y == 0 or grid[y-1][x] == 1) and (y == h-1 or grid[y+1][x] == 1)
-                        hw = (x == 0 or grid[y][x-1] == 1) and (x == w-1 or grid[y][x+1] == 1)
+                        vw = cell_is_wall(y - 1, x) and cell_is_wall(y + 1, x)
+                        hw = cell_is_wall(y, x - 1) and cell_is_wall(y, x + 1)
                         if vw or hw:
                             narrow += 1
             bid = "bp-" + uuid.uuid4().hex[:8]
@@ -1127,12 +1200,14 @@ class RoboFlowHandler(BaseHTTPRequestHandler):
             now = utc_now()
             with _db_lock:
                 conn = get_conn()
-                conn.execute(
-                    "INSERT INTO blueprints (id, name, site_id, width, height, grid_json, narrow_cells, chargers, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (bid, name, site_id, w, h, json.dumps(grid), narrow, chargers, now)
-                )
-                conn.commit()
-                conn.close()
+                try:
+                    conn.execute(
+                        "INSERT INTO blueprints (id, name, site_id, width, height, grid_json, narrow_cells, chargers, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (bid, name, site_id, w, h, json.dumps(grid), narrow, chargers, now)
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
             rec = {"id": bid, "name": name, "site_id": site_id, "w": w, "h": h, "narrow_cells": narrow, "chargers": chargers, "created_at": now, "grid": grid}
             broadcast_event("blueprint_saved", {k: v for k, v in rec.items() if k != "grid"})
             self.send_json(201, rec)
@@ -1143,17 +1218,23 @@ class RoboFlowHandler(BaseHTTPRequestHandler):
             site_id = str(body.get("site_id", "site-hyd-01"))[:32]
             source = str(body.get("source", "external-wms")).strip()[:36]
             priority = "burst" if str(body.get("priority", "normal")).lower() in ("burst", "high", "urgent", "express") else "normal"
-            count = max(1, min(60, int(body.get("count", 10))))
+            try:
+                count = parse_int(body.get("count"), 10, lo=1, hi=60, field="count")
+            except ValueError as e:
+                self.send_json(400, {"error": str(e)})
+                return
             oid = "ord-" + uuid.uuid4().hex[:8]
             now = utc_now()
             with _db_lock:
                 conn = get_conn()
-                conn.execute(
-                    "INSERT INTO wms_orders (id, site_id, source, priority, order_count, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                    (oid, site_id, source, priority, count, now)
-                )
-                conn.commit()
-                conn.close()
+                try:
+                    conn.execute(
+                        "INSERT INTO wms_orders (id, site_id, source, priority, order_count, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                        (oid, site_id, source, priority, count, now)
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
             evt = {"id": oid, "site_id": site_id, "source": source, "priority": priority, "count": count, "created_at": now}
             broadcast_event("order_burst", evt)
             self.send_json(201, {"accepted": True, **evt})
@@ -1163,44 +1244,50 @@ class RoboFlowHandler(BaseHTTPRequestHandler):
         if path == "/api/benchmarks":
             rid = "bm-" + uuid.uuid4().hex[:8]
             now = utc_now()
-            rec = (
-                rid,
-                str(body.get("site_id", "site-hyd-01")),
-                str(body.get("map_name", "Unknown"))[:48],
-                int(body.get("bots", 12)),
-                int(body.get("seed", 2026)),
-                int(body.get("ticks", 300)),
-                int(body.get("deadlocks_a", 0)),
-                int(body.get("deadlocks_c", 0)),
-                int(body.get("completed_a", 0)),
-                int(body.get("completed_c", 0)),
-                str(body.get("idle_pct_a", "—")),
-                str(body.get("idle_pct_c", "—")),
-                str(body.get("cycle_a", "—")),
-                str(body.get("cycle_c", "—")),
-                int(body.get("charger_wait_a", 0)),
-                int(body.get("charger_wait_c", 0)),
-                int(body.get("recoveries_c", 0)),
-                now,
-            )
+            try:
+                rec = (
+                    rid,
+                    str(body.get("site_id", "site-hyd-01")),
+                    str(body.get("map_name", "Unknown"))[:48],
+                    parse_int(body.get("bots"), 12, lo=1, field="bots"),
+                    parse_int(body.get("seed"), 2026, field="seed"),
+                    parse_int(body.get("ticks"), 300, lo=1, field="ticks"),
+                    parse_int(body.get("deadlocks_a"), 0, lo=0, field="deadlocks_a"),
+                    parse_int(body.get("deadlocks_c"), 0, lo=0, field="deadlocks_c"),
+                    parse_int(body.get("completed_a"), 0, lo=0, field="completed_a"),
+                    parse_int(body.get("completed_c"), 0, lo=0, field="completed_c"),
+                    str(body.get("idle_pct_a", "—")),
+                    str(body.get("idle_pct_c", "—")),
+                    str(body.get("cycle_a", "—")),
+                    str(body.get("cycle_c", "—")),
+                    parse_int(body.get("charger_wait_a"), 0, lo=0, field="charger_wait_a"),
+                    parse_int(body.get("charger_wait_c"), 0, lo=0, field="charger_wait_c"),
+                    parse_int(body.get("recoveries_c"), 0, lo=0, field="recoveries_c"),
+                    now,
+                )
+            except ValueError as e:
+                self.send_json(400, {"error": str(e)})
+                return
             with _db_lock:
                 conn = get_conn()
-                conn.execute("""
-                    INSERT INTO benchmarks (
-                        id, site_id, map_name, bots, seed, ticks,
-                        deadlocks_a, deadlocks_c, completed_a, completed_c,
-                        idle_pct_a, idle_pct_c, cycle_a, cycle_c,
-                        charger_wait_a, charger_wait_c, recoveries_c, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, rec)
-                conn.commit()
-                conn.close()
+                try:
+                    conn.execute("""
+                        INSERT INTO benchmarks (
+                            id, site_id, map_name, bots, seed, ticks,
+                            deadlocks_a, deadlocks_c, completed_a, completed_c,
+                            idle_pct_a, idle_pct_c, cycle_a, cycle_c,
+                            charger_wait_a, charger_wait_c, recoveries_c, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, rec)
+                    conn.commit()
+                finally:
+                    conn.close()
             payload = {"id": rid, "created_at": now, "map_name": rec[2], "completed_a": rec[8], "completed_c": rec[9], "deadlocks_a": rec[6], "deadlocks_c": rec[7]}
             broadcast_event("benchmark_saved", payload)
             self.send_json(201, payload)
             return
 
-        # Auth: Public User Registration (Auto-starts 30-Day Free Trial!)
+        # Auth: Public User Registration (Creates Enquiry & Demo Account)
         if path == "/api/auth/register":
             email = str(body.get("email", "")).strip().lower()[:120]
             password = str(body.get("password", ""))
@@ -1213,7 +1300,6 @@ class RoboFlowHandler(BaseHTTPRequestHandler):
             ph, salt = hash_password(password)
             now_dt = utc_now_dt()
             now_s = fmt_dt(now_dt)
-            trial_end_s = fmt_dt(now_dt + timedelta(days=30))
             try:
                 with _db_lock:
                     conn = get_conn()
@@ -1359,7 +1445,13 @@ class RoboFlowHandler(BaseHTTPRequestHandler):
                 cycle = "annual"
             pobj = PLAN_MAP[pid_plan]
             default_mrr = plan_monthly_eq(pobj, cycle)
-            mrr = int(body.get("monthly_value_usd", default_mrr))
+            try:
+                mrr = parse_int(body.get("monthly_value_usd"), default_mrr, lo=0, field="monthly_value_usd")
+                whs = parse_int(body.get("warehouse_count"), 1, lo=1, field="warehouse_count")
+                shuttles = parse_int(body.get("active_shuttles"), 12, lo=1, field="active_shuttles")
+            except ValueError as e:
+                self.send_json(400, {"error": str(e)})
+                return
             status = str(body.get("status", "active")).strip().lower()
             if status not in ("active", "trial", "paused"):
                 status = "active"
@@ -1367,25 +1459,27 @@ class RoboFlowHandler(BaseHTTPRequestHandler):
             now_s = fmt_dt(utc_now_dt())
             with _db_lock:
                 conn = get_conn()
-                conn.execute("""
-                    INSERT INTO partners (
-                        id, company_name, contact_name, contact_email, region, warehouse_count,
-                        active_shuttles, plan_id, billing_cycle, monthly_value_usd, status, notes, is_demo, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-                """, (
-                    rec_id, cname,
-                    str(body.get("contact_name", "")).strip()[:60],
-                    str(body.get("contact_email", "")).strip()[:100],
-                    str(body.get("region", "AP-South-1")).strip()[:32],
-                    max(1, int(body.get("warehouse_count", 1))),
-                    max(1, int(body.get("active_shuttles", 12))),
-                    pid_plan, cycle, max(0, mrr), status,
-                    str(body.get("notes", "")).strip()[:200],
-                    now_s,
-                ))
-                row = dict(conn.execute("SELECT * FROM partners WHERE id=?", (rec_id,)).fetchone())
-                conn.commit()
-                conn.close()
+                try:
+                    conn.execute("""
+                        INSERT INTO partners (
+                            id, company_name, contact_name, contact_email, region, warehouse_count,
+                            active_shuttles, plan_id, billing_cycle, monthly_value_usd, status, notes, is_demo, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                    """, (
+                        rec_id, cname,
+                        str(body.get("contact_name", "")).strip()[:60],
+                        str(body.get("contact_email", "")).strip()[:100],
+                        str(body.get("region", "AP-South-1")).strip()[:32],
+                        whs,
+                        shuttles,
+                        pid_plan, cycle, mrr, status,
+                        str(body.get("notes", "")).strip()[:200],
+                        now_s,
+                    ))
+                    row = dict(conn.execute("SELECT * FROM partners WHERE id=?", (rec_id,)).fetchone())
+                    conn.commit()
+                finally:
+                    conn.close()
             broadcast_event("partner_updated", {"id": rec_id})
             self.send_json(201, {"partner": row})
             return
@@ -1436,9 +1530,14 @@ class RoboFlowHandler(BaseHTTPRequestHandler):
                 cycle = str(body.get("billing_cycle", cur_d["billing_cycle"])).lower()
                 if cycle not in ("monthly", "quarterly", "annual"):
                     cycle = cur_d["billing_cycle"]
-                shuttles = max(1, int(body.get("active_shuttles", cur_d["active_shuttles"])))
-                whs = max(1, int(body.get("warehouse_count", cur_d["warehouse_count"])))
-                mrr = max(0, int(body.get("monthly_value_usd", cur_d["monthly_value_usd"])))
+                try:
+                    shuttles = parse_int(body.get("active_shuttles"), cur_d["active_shuttles"], lo=1, field="active_shuttles")
+                    whs = parse_int(body.get("warehouse_count"), cur_d["warehouse_count"], lo=1, field="warehouse_count")
+                    mrr = parse_int(body.get("monthly_value_usd"), cur_d["monthly_value_usd"], lo=0, field="monthly_value_usd")
+                except ValueError as e:
+                    conn.close()
+                    self.send_json(400, {"error": str(e)})
+                    return
                 notes = str(body.get("notes", cur_d["notes"] or ""))[:200]
                 conn.execute(
                     "UPDATE partners SET status=?, plan_id=?, billing_cycle=?, active_shuttles=?, warehouse_count=?, monthly_value_usd=?, notes=? WHERE id=?",
@@ -1451,7 +1550,7 @@ class RoboFlowHandler(BaseHTTPRequestHandler):
             self.send_json(200, {"partner": row})
             return
 
-        # Admin: Update User Status / Plan
+        # Admin: Update User Status
         if path.startswith("/api/admin/users/"):
             u = self.require_user(admin_only=True)
             if not u:

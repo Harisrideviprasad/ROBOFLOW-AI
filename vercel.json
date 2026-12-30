@@ -1,0 +1,22 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": "/api/index.py"
+    },
+    {
+      "source": "/",
+      "destination": "/ROBOFLOW-AI.html"
+    },
+    {
+      "source": "/index.html",
+      "destination": "/ROBOFLOW-AI.html"
+    }
+  ],
+  "functions": {
+    "api/index.py": {
+      "includeFiles": "{roboflow_server.py,ROBOFLOW-AI.html,roboflow_cloud.db}"
+    }
+  }
+}

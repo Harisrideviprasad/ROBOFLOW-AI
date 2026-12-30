@@ -1,0 +1,14 @@
+# Python bytecode & cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Environment / local secrets
+.env
+.env.*
+
+# OS / Editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log

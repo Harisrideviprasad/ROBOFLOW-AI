@@ -47,6 +47,13 @@ The SQLite database (`roboflow_cloud.db`) is automatically created and seeded on
 - **One-time fees:** 8-week pilot `₹1,50,000` · Warehouse mapping `₹75,000` · Integration `₹2,50,000` (fleets above 80 robots: custom quote).
 - *All prices, partner entries, and revenue figures are proposed estimates in Demo Billing Mode; no real payment has been received.*
 
+## Deploy to Vercel
+This repository includes `vercel.json`, `.vercelignore`, and `api/index.py`:
+- **`/`** and **`/index.html`** rewrite directly to `ROBOFLOW-AI.html` (served as a static page from Vercel's CDN).
+- **`/api/*`** routes to the zero-dependency Python serverless function in `api/index.py` (wrapping `roboflow_server.py`).
+- On Vercel, SQLite automatically runs in writable **`/tmp/roboflow_cloud.db`** (seeded from `roboflow_cloud.db` on cold start). Note that `/tmp` storage is ephemeral and resets across cold starts, and SSE streaming degrades cleanly to single-response REST mode.
+- The unrelated local `server.js` file is excluded from Vercel builds via `.vercelignore`.
+
 ## Optional Environment Variables
 - `ROBOFLOW_HOST` (default `0.0.0.0`)
 - `ROBOFLOW_PORT` (default `8080`)
